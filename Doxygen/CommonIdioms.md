@@ -47,6 +47,26 @@ if (log.ErrCount() > 0)
 `GetAndClearStack*` clears the stack as a side effect; call it from the layer
 that owns reporting and not from inside library code.
 
+The log file is created when the first message is logged, so a process that
+only queries the stack leaves no file behind. Its name comes from the first of:
+
+1. `xms::XmLog::LogFilenameCallback()`, when an application sets it. Set it
+   before anything is logged.
+2. A unique `<random>debug.log` in the folder the `XMS_PYTHON_APP_TEMP_DIRECTORY`
+   environment variable names, when that folder exists. This is the variable
+   `xms.core.filesystem.filesystem.temp_filename()` reads, so a Python app or
+   test run that sets it keeps its logs with its other temp files. If the
+   folder exists but cannot be written, nothing is logged.
+3. The same name in the system temp folder. If that cannot be found either
+   (`TMPDIR` names a missing folder, say), nothing is logged.
+
+The default name is chosen once per copy of xmscore, normally at its first
+message, so set the variable before then. The file stays open until the log
+instance is destroyed, normally when the process exits, so on Windows its
+folder cannot be deleted before then. Each Python extension module links
+xmscore statically and keeps its own log, so one process may write several
+files.
+
 Guarded returns with `XM_ENSURE_TRUE` {#IdiomXmEnsureTrue}
 -------------------------------------
 
