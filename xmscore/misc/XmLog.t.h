@@ -20,5 +20,8 @@ class XmLogUnitTests : public CxxTest::TestSuite
 {
 public:
   void testAll();
+  void testFileOpenedOnFirstMessage();
+  void testLogDirectoryFromEnvironment();
+  void testNoDefaultLogWithoutTempFolder();
 };
 #endif

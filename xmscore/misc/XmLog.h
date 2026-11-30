@@ -104,7 +104,10 @@ class XmLog : public xms::Singleton<XmLog>
 
 public:
   ~XmLog();
-  /// \brief Append a message at the given log level. a_file/a_line identify the call site (use __FILE__/__LINE__ via XM_LOG).
+  /// \brief Append a message at the given log level. a_file/a_line identify
+  ///        the call site (use __FILE__/__LINE__ via XM_LOG). The first
+  ///        message opens the log file (see LogFilename), which stays open
+  ///        until this instance is destroyed, normally when the process exits.
   void Log(const char* const a_file,
            int a_line,
            xmlog::MessageTypeEnum a_level,
@@ -119,8 +122,20 @@ public:
   /// \brief Return and clear the stackable error stack as a single newline-separated string.
   std::string GetAndClearStackStr();
   /// \brief Access the callback that produces the on-disk log file name; assignable to override.
+  ///        Each instance calls it once, when it logs its first message, and
+  ///        then creates or opens the file; a process that never logs opens
+  ///        no file. Set it before anything is logged. It runs with the log's
+  ///        lock held, on whichever thread logs first, so it must not log.
   static XmLogFilenameCallback& LogFilenameCallback();
-  /// \brief Return the resolved on-disk log file name.
+  /// \brief Return the resolved on-disk log file name. XmLog does not create
+  ///        the file until a message is logged. Without a callback, the name
+  ///        is unique, in the folder XMS_PYTHON_APP_TEMP_DIRECTORY names (a
+  ///        relative one is taken from the current working folder), or in the
+  ///        system temp folder when that variable is unset, empty or names a
+  ///        missing folder. It is empty, and nothing is logged, when the
+  ///        system temp folder cannot be found either, and in Emscripten
+  ///        builds. Nothing is logged when the folder cannot be written. The
+  ///        name is fixed the first time it is needed.
   static std::string LogFilename();
 
 private:
