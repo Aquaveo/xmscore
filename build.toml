@@ -57,6 +57,7 @@ testing_headers = [
     "xmscore/math/math.t.h",
     "xmscore/misc/Observer.t.h",
     "xmscore/misc/Progress.t.h",
+    "xmscore/misc/Singleton.t.h",
     "xmscore/misc/StringUtil.t.h",
     "xmscore/misc/XmError.t.h",
     "xmscore/misc/XmLog.t.h",

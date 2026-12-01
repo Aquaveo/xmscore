@@ -28,45 +28,54 @@ class Singleton
 {
 public:
   //----------------------------------------------------------------------------
-  /// \brief Get the instance of the singleton.
-  /// \param a_delete If true delete the instance and recreate next time.
-  ///          RETURNS AN INVALID INSTANCE.
-  /// \param a_new A new pointer to use as the instance when called the first
-  ///          time or just after the instance has been deleted.
+  /// \brief Get the instance of the singleton, creating it on first use or
+  ///        after it has been deleted.
   /// \return A reference to the instance.
   //----------------------------------------------------------------------------
-  static T& Instance(bool a_delete = false, T* a_new = NULL)
+  static T& Instance()
   {
+    // Never null: without a_delete, Instance(bool, T*) always has an instance.
+    return *Instance(false);
+  } // Instance
+
+  //----------------------------------------------------------------------------
+  /// \brief Delete the instance, or make sure there is one.
+  ///
+  /// To delete the instance prefer Delete(), and to get it prefer Instance().
+  /// This overload returns a pointer rather than a reference because after a
+  /// delete there is no instance to refer to.
+  /// \param a_delete If true delete the instance; the next call creates a new
+  ///          one. a_new is ignored.
+  /// \param a_new A new pointer to use as the instance when called the first
+  ///          time or just after the instance has been deleted; the singleton
+  ///          then owns it. Whenever it is not used (an instance exists, or
+  ///          a_delete is true) the caller keeps ownership. If null, a
+  ///          default-constructed T is created instead.
+  /// \return The instance, or nullptr when a_delete is true.
+  //----------------------------------------------------------------------------
+  static T* Instance(bool a_delete, T* a_new = nullptr)
+  {
+    // Keep this static here: binaries built against earlier versions of this
+    // header inline code that names it as Instance(bool, T*)'s local, and
+    // moving it would give them a second, separate instance.
     static boost::shared_ptr<T> theSingleInstance;
 
     if (a_delete)
     {
-      if (theSingleInstance)
-      {
-        theSingleInstance.reset();
-      }
+      theSingleInstance.reset();
     }
-    else
+    else if (!theSingleInstance)
     {
-      if (NULL == theSingleInstance)
-      {
-        theSingleInstance.reset(a_new ? a_new : new T);
-      }
+      theSingleInstance.reset(a_new ? a_new : new T);
     }
-    if (theSingleInstance)
-    {
-      return *theSingleInstance;
-    }
-    else
-    {
-      return *theSingleInstance.get();
-    }
+    return theSingleInstance.get();
   } // Instance
 
   //----------------------------------------------------------------------------
-  /// \brief Delete the singleton instance.
+  /// \brief Delete the singleton instance. The next call to Instance() creates
+  ///        a new one.
   //----------------------------------------------------------------------------
-  static void Delete() { Instance(true, boost::shared_ptr<T>()); }
+  static void Delete() { Instance(true); }
 }; // class Singleton
 ////////////////////////////////////////////////////////////////////////////////
 /// \class SharedSingleton
