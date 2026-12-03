@@ -87,6 +87,18 @@
 # runners and `.export/` is the hand-off between them; here they are one
 # job on one runner, so the packages are already in the cache that built
 # them and there is nothing to restore.
+#
+# Windows builds twice, as two toolsets on the `windows` job's matrix:
+# Visual Studio 2022 (msvc 194) on windows-2022, and Visual Studio 2026
+# (msvc 195) on windows-2025. Both publish Conan packages to the same
+# remote -- Conan keeps the two compiler versions apart by package id, and
+# `job deploy --platform windows_vs2026` restricts the msvc 195 legs'
+# upload to compiler.version=195 -- but only the msvc 194 legs publish a
+# wheel: a wheel's name does not say which compiler built it, so a second
+# one would overwrite the first on the index. Conan reads the msvc 195
+# toolchain from Visual Studio 18 itself, so an image that no longer has
+# VS 2026 fails those legs ("VS non-existing installation") rather than
+# building with another compiler. See docs/USAGE.md §10.1.
 
 name: XmsCore-CI
 
@@ -122,7 +134,7 @@ jobs:
         run: |
           # The plugins the generated .flake8 relies on ride in on the [ci]
           # extra; xmsconan's pyproject.toml says which, and why each one.
-          pip install --upgrade "xmsconan[ci]>=2.31.0,<3" -i https://public.aquapi.aquaveo.com/aquaveo/dev/+simple
+          pip install --upgrade "xmsconan[ci]>=2.35.0,<3" -i https://public.aquapi.aquaveo.com/aquaveo/dev/+simple
       # Generates .flake8 first, so CI lints with the same config developers
       # use locally. Do not inline the flake8 settings here: that duplicates
       # .flake8.jinja and the two copies drift apart silently. Which package
@@ -174,7 +186,7 @@ jobs:
       # Install Python Dependencies
       - name: Install Python Dependencies
         run: |
-          python -m pip install --upgrade "xmsconan[ci]>=2.31.0,<3" -i https://public.aquapi.aquaveo.com/aquaveo/dev/+simple
+          python -m pip install --upgrade "xmsconan[ci]>=2.35.0,<3" -i https://public.aquapi.aquaveo.com/aquaveo/dev/+simple
       # Build the Conan Package
       - name: Build the Conan Packages
         run: xmsconan job build
@@ -289,7 +301,7 @@ jobs:
       # Install Python Dependencies
       - name: Install Python Dependencies
         run: |
-          pip install --upgrade "xmsconan[ci]>=2.31.0,<3" -i https://public.aquapi.aquaveo.com/aquaveo/dev/+simple
+          pip install --upgrade "xmsconan[ci]>=2.35.0,<3" -i https://public.aquapi.aquaveo.com/aquaveo/dev/+simple
       # Build the Conan Package
       - name: Build the Conan Packages
         run: xmsconan job build
@@ -380,10 +392,22 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: [windows-2022]
+        compiler-version: [17, 18]
         python-version: ["3.10", "3.13", "3.14"]
-        compiler-version: [17]
         build_type: ["Release", "Debug"]
+        # What each toolset adds to its legs. GitHub adds an include entry's
+        # other keys to every leg whose compiler-version it names, so each
+        # Visual Studio brings its own runner image, the matrix key `job
+        # build` and `job deploy` select, and whether it ships the wheel.
+        include:
+          - compiler-version: 17
+            platform: windows-2022
+            matrix-key: windows
+            wheel: true
+          - compiler-version: 18
+            platform: windows-2025
+            matrix-key: windows_vs2026
+            wheel: false
 
     env:
       MATRIX_NAME: ${{ matrix.platform }}-VS${{ matrix.compiler-version }}-${{ matrix.build_type }}-py${{ matrix.python-version }}
@@ -416,13 +440,13 @@ jobs:
       # Install Python Dependencies
       - name: Install Python Dependencies
         run: |
-          python -m pip install --upgrade "xmsconan[ci]>=2.31.0,<3" -i https://public.aquapi.aquaveo.com/aquaveo/dev/+simple
+          python -m pip install --upgrade "xmsconan[ci]>=2.35.0,<3" -i https://public.aquapi.aquaveo.com/aquaveo/dev/+simple
       # Setup Visual Studio
       - name: Setup Visual Studio
         uses: microsoft/setup-msbuild@30375c66a4eea26614e0d39710365f22f8b0af57  # v3
       # Build the Conan Package
       - name: Build the Conan Packages
-        run: xmsconan job build
+        run: xmsconan job build --platform ${{ matrix.matrix-key }}
         shell: cmd
         env:
           CONAN_LOGIN_USERNAME: ${{ secrets.CONAN2_USER_SECRET }}
@@ -439,7 +463,7 @@ jobs:
         with:
           name: wheel-${{ runner.os }}-py${{ matrix.python-version }}
           path: wheelhouse/*.whl
-        if: matrix.build_type == 'Release'
+        if: matrix.wheel && matrix.build_type == 'Release'
       # Upload wheel to Aquapi
       - name: Upload wheel to Aquapi
         run: |
@@ -451,10 +475,10 @@ jobs:
           AQUAPI_PASSWORD: ${{ secrets.AQUAPI_PASSWORD_SECRET }}
           AQUAPI_URL: ${{ vars.AQUAPI_URL_DEV || secrets.AQUAPI_URL_DEV || 'https://public.aquapi.aquaveo.com/aquaveo/dev/' }}
           AQUAPI_URL_SOURCE: ${{ vars.AQUAPI_URL_DEV && 'the AQUAPI_URL_DEV variable' || secrets.AQUAPI_URL_DEV && 'the AQUAPI_URL_DEV secret' || 'the built-in default' }}
-        if: startsWith(github.ref, 'refs/tags/') && matrix.build_type == 'Release'
+        if: startsWith(github.ref, 'refs/tags/') && matrix.wheel && matrix.build_type == 'Release'
       # Upload Release to Conan, and archive what was uploaded
       - name: Upload Releases to Conan
-        run: xmsconan job deploy --conan-only --from-cache --cache-archive ${{ env.MATRIX_NAME }}.tar.gz
+        run: xmsconan job deploy --conan-only --platform ${{ matrix.matrix-key }} --from-cache --cache-archive ${{ env.MATRIX_NAME }}.tar.gz
         shell: cmd
         env:
           CONAN_LOGIN_USERNAME: ${{ secrets.CONAN2_USER_SECRET }}
