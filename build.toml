@@ -107,6 +107,7 @@ python_versions = ["3.10", "3.13", "3.14"]
 mac_python_versions = ["3.13", "3.14"]
 linux_python_versions = ["3.13", "3.14"]
 coverage = true
+windows_wheel_repair = true
 
 [coverage]
 # Pinned so adding 3.14 to the build matrix does not also move the coverage
