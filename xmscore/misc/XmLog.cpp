@@ -22,8 +22,10 @@
 
 // 3. Standard library headers
 #include <cstdio>
+#include <cstdlib>
 #include <ctime>
 #include <fstream>
+#include <optional>
 #include <sstream>
 
 // 4. External library headers
@@ -121,6 +123,87 @@ static std::string iTimestamp()
   return timeBuf;
 } // iTimestamp
 
+#if !defined(__EMSCRIPTEN__)
+namespace
+{
+//------------------------------------------------------------------------------
+/// \brief Return the value of an environment variable.
+///
+/// On Windows this reads the process environment, not the C runtime's copy:
+/// a statically linked runtime takes its copy when the module loads, so it
+/// would miss a value Python sets afterwards.
+/// \param a_name: The variable's name.
+/// \return The value, or std::nullopt when the variable is not set.
+//------------------------------------------------------------------------------
+std::optional<std::string> iEnvironmentVariable(const char* a_name)
+{
+#if defined(_WIN32) || defined(_WIN64)
+  // With no buffer, the size needed including the terminating null; 0 when
+  // the variable is not set.
+  const DWORD size = GetEnvironmentVariableA(a_name, nullptr, 0);
+  if (size == 0)
+    return std::nullopt;
+  std::string value(size, '\0');
+  const DWORD length = GetEnvironmentVariableA(a_name, &value[0], size);
+  if (length >= size)
+    return std::nullopt; // the value grew between the two calls
+  value.resize(length);
+  return value;
+#else
+  const char* value = std::getenv(a_name);
+  if (value == nullptr)
+    return std::nullopt;
+  return std::string(value);
+#endif
+} // iEnvironmentVariable
+//------------------------------------------------------------------------------
+/// \brief Return the folder the default log file goes in: the one
+///        XMS_PYTHON_APP_TEMP_DIRECTORY names when it exists, made absolute,
+///        otherwise the system temp folder. See XmLog::LogFilename.
+/// \return The folder, or an empty path when the system temp folder cannot be
+///         found either (TMPDIR names a missing folder, say).
+//------------------------------------------------------------------------------
+bfs::path iLogDirectory()
+{
+  const std::optional<std::string> value = iEnvironmentVariable("XMS_PYTHON_APP_TEMP_DIRECTORY");
+  boost::system::error_code ec;
+  if (value && !value->empty() && bfs::is_directory(*value, ec))
+  {
+    const bfs::path dir(*value);
+    if (dir.is_absolute())
+      return dir;
+    // The log's name is kept for the life of the process, so fix a relative
+    // folder now, against the current working folder.
+    const bfs::path cwd = bfs::current_path(ec);
+    if (!ec)
+      return cwd / dir;
+  }
+  // Not the throwing overload: this runs inside Log, which must not throw
+  // because of where the log goes.
+  boost::system::error_code tempError;
+  const bfs::path temp = bfs::temp_directory_path(tempError);
+  return tempError ? bfs::path() : temp;
+} // iLogDirectory
+//------------------------------------------------------------------------------
+/// \brief Return a new unique name for the default log file, in iLogDirectory.
+/// \return The name, or an empty string when there is no folder or no unique
+///         name can be made; then nothing is logged.
+//------------------------------------------------------------------------------
+std::string iDefaultLogPath()
+{
+  const bfs::path dir = iLogDirectory();
+  if (dir.empty())
+    return std::string();
+  boost::system::error_code ec;
+  const bfs::path name = bfs::unique_path("%%%%-%%%%-%%%%-%%%%", ec);
+  if (ec)
+    return std::string();
+  return (dir / name).string() + "debug.log";
+} // iDefaultLogPath
+
+} // unnamed namespace
+#endif
+
 /// Callback to return the name of the log file
 static XmLogFilenameCallback fg_logFilenameCallback;
 
@@ -137,13 +220,16 @@ struct XmLog::Impl
 
   /// Stack of messages that can be shown at a later time
   MessageStack m_stackedMessages;
-  /// Used to setup log file first time something is logged
+  /// Used to write "Start Log" the first time something is logged
   bool m_firstRun;
   /// Mutex for thread-safe file writes
   std::mutex m_mutex;
   /// Log file handle (using FILE* to avoid std::ostream locale issues in shared libraries)
   FILE* m_logFile = nullptr;
+  /// Set once OpenLogFile has run, so a failed open is not retried per message
+  bool m_openAttempted = false;
 
+  void OpenLogFile();
   void StackedErrToStream(std::ostream& a_os);
 };
 
@@ -157,16 +243,14 @@ struct XmLog::Impl
 ////////////////////////////////////////////////////////////////////////////////
 //------------------------------------------------------------------------------
 /// \brief constructor
+///
+/// Does not open the log file: Log opens it on the first message, so a
+/// process that only queries the error stack leaves no empty file behind.
 //------------------------------------------------------------------------------
 XmLog::XmLog()
 : Singleton()
 , m(new Impl())
 {
-  std::string filename = XmLog::LogFilename();
-  if (!filename.empty())
-  {
-    m->m_logFile = std::fopen(filename.c_str(), "a");
-  }
 } // XmLog::XmLog
 //------------------------------------------------------------------------------
 /// \brief destructor
@@ -194,7 +278,7 @@ void XmLog::Log(const char* const a_file,
   if (m->m_firstRun)
   {
     m->m_firstRun = false;
-    // Make sure the log file is created
+    // Mark where this instance's messages begin in the log
     XM_LOG(xmlog::debug, "Start Log");
   }
 
@@ -205,6 +289,7 @@ void XmLog::Log(const char* const a_file,
 
   {
     std::lock_guard<std::mutex> lock(m->m_mutex);
+    m->OpenLogFile();
     if (m->m_logFile)
     {
       std::string ts = iTimestamp();
@@ -247,8 +332,9 @@ MessageStack XmLog::GetAndClearStack()
 //------------------------------------------------------------------------------
 /// \brief Set the callback that returns the log filename.
 ///
-/// Static because the XmLog constructor needs it, so we must set it BEFORE
-/// we construct the XmLog singleton.
+/// Static so it can be set before the singleton exists and survives
+/// Instance(true). An instance calls it once, when it logs its first message,
+/// so set it BEFORE anything is logged.
 /// \return The callback.
 //------------------------------------------------------------------------------
 XmLogFilenameCallback& XmLog::LogFilenameCallback()
@@ -258,8 +344,17 @@ XmLogFilenameCallback& XmLog::LogFilenameCallback()
 //------------------------------------------------------------------------------
 /// \brief Return the name of the log file.
 ///
-/// Static because the XmLog constructor needs it, so we must set
-/// LogFilenameCallback BEFORE we construct the XmLog singleton.
+/// Static so it can be called without an instance. Returns what
+/// LogFilenameCallback returns, if one is set. Otherwise returns a unique name
+/// in the folder XMS_PYTHON_APP_TEMP_DIRECTORY names (a relative one is taken
+/// from the current working folder), or in the system temp folder when that
+/// variable is unset, empty, or names a folder that does not exist. If the
+/// folder exists but cannot be written, nothing is logged. If the system temp
+/// folder cannot be found either, the name is empty and nothing is logged. The
+/// default name is chosen the first time it is needed (normally when the first
+/// message is logged) and kept for the life of this copy of xmscore, so set
+/// the variable before then. Emscripten builds have no default name and write
+/// no log.
 /// \return The name of the log file.
 //------------------------------------------------------------------------------
 std::string XmLog::LogFilename()
@@ -268,19 +363,34 @@ std::string XmLog::LogFilename()
   {
     return LogFilenameCallback()(); // Call the callback function
   }
-  else
-  {
-    static std::string fg_logPath;
-#if !defined(__EMSCRIPTEN__)
-    if (fg_logPath.empty())
-    {
-      bfs::path p = bfs::temp_directory_path() / bfs::unique_path();
-      fg_logPath = p.string() + "debug.log";
-    }
+#if defined(__EMSCRIPTEN__)
+  return std::string();
+#else
+  // A function-local static is initialized once, even when several threads
+  // call this at the same time.
+  static const std::string fg_logPath = iDefaultLogPath();
+  return fg_logPath;
 #endif
-    return fg_logPath;
-  }
 } // XmLog::LogFilename
+//------------------------------------------------------------------------------
+/// \brief Open the log file the first time it is needed. Call with m_mutex
+///        held.
+///
+/// Opening on the first message rather than in the constructor means a
+/// process that never logs (it only calls ErrCount or GetAndClearStack)
+/// creates no file.
+//------------------------------------------------------------------------------
+void XmLog::Impl::OpenLogFile()
+{
+  if (m_openAttempted)
+    return;
+  m_openAttempted = true;
+  std::string filename = XmLog::LogFilename();
+  if (!filename.empty())
+  {
+    m_logFile = std::fopen(filename.c_str(), "a");
+  }
+} // XmLog::Impl::OpenLogFile
 //------------------------------------------------------------------------------
 /// \brief Sends error stack to passed stream. Formats for dialog box
 /// \param a_os: The stream.
@@ -357,6 +467,82 @@ void iTest_XM_LOG_gui()
   XM_LOG(xmlog::error, "Test Log");
 }
 
+#if !defined(__EMSCRIPTEN__)
+namespace
+{
+//------------------------------------------------------------------------------
+/// \brief Sets an environment variable for the life of the object, then puts
+///        back the value it had, or removes it if it was not set.
+//------------------------------------------------------------------------------
+class iScopedEnvironmentVariable
+{
+public:
+  /// \brief Set the variable, remembering its current value.
+  /// \param a_name: The variable's name.
+  /// \param a_value: The value to set; std::nullopt removes the variable.
+  iScopedEnvironmentVariable(const char* a_name, const std::optional<std::string>& a_value)
+  : m_name(a_name)
+  , m_previous(iEnvironmentVariable(a_name))
+  { Set(a_value); }
+  /// \brief Put back the value the variable had before.
+  ~iScopedEnvironmentVariable() { Set(m_previous); }
+  iScopedEnvironmentVariable(const iScopedEnvironmentVariable&) = delete;
+  iScopedEnvironmentVariable& operator=(const iScopedEnvironmentVariable&) = delete;
+
+private:
+  /// \brief Set the variable, or remove it when a_value is std::nullopt.
+  /// \param a_value: The value.
+  void Set(const std::optional<std::string>& a_value)
+  {
+#if defined(_WIN32) || defined(_WIN64)
+    // The process environment, which iEnvironmentVariable reads
+    SetEnvironmentVariableA(m_name.c_str(), a_value ? a_value->c_str() : nullptr);
+#else
+    if (a_value)
+      setenv(m_name.c_str(), a_value->c_str(), 1);
+    else
+      unsetenv(m_name.c_str());
+#endif
+  }
+
+  std::string m_name;                    ///< The variable's name
+  std::optional<std::string> m_previous; ///< Its value before; std::nullopt if not set
+};
+//------------------------------------------------------------------------------
+/// \brief Logs to the file a callback names for the life of the object, then
+///        puts back the previous callback. Each change drops the current
+///        instance, so the next message opens the file the callback then
+///        names, and the destructor closes this object's file.
+//------------------------------------------------------------------------------
+class iScopedLogFilenameCallback
+{
+public:
+  /// \brief Set the callback, remembering the current one.
+  /// \param a_callback: The callback to log with.
+  explicit iScopedLogFilenameCallback(const XmLogFilenameCallback& a_callback)
+  : m_previous(XmLog::LogFilenameCallback())
+  {
+    XmLog::LogFilenameCallback() = a_callback;
+    // Drop the current instance, which may already have opened the default
+    // log. The reference Instance(true) returns is invalid and must not be used.
+    XmLog::Instance(true);
+  }
+  /// \brief Close this object's file and put back the previous callback.
+  ~iScopedLogFilenameCallback()
+  {
+    XmLog::Instance(true);
+    XmLog::LogFilenameCallback() = m_previous;
+  }
+  iScopedLogFilenameCallback(const iScopedLogFilenameCallback&) = delete;
+  iScopedLogFilenameCallback& operator=(const iScopedLogFilenameCallback&) = delete;
+
+private:
+  XmLogFilenameCallback m_previous; ///< The callback before; may be empty
+};
+
+} // unnamed namespace
+#endif
+
 } // xms namespace
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -375,6 +561,95 @@ void XmLogUnitTests::testAll()
   // xms::iTest_XM_LOG_stackable();
   // xms::iTest_XM_LOG_gui();
 }
+//------------------------------------------------------------------------------
+/// \brief Querying the log does not create its file; the first message does.
+//------------------------------------------------------------------------------
+void XmLogUnitTests::testFileOpenedOnFirstMessage()
+{
+#if !defined(__EMSCRIPTEN__)
+  using namespace xms;
+  const bfs::path path = bfs::temp_directory_path() / bfs::unique_path("xmlog-%%%%-%%%%-test.log");
+  {
+    // The previous log comes back for the tests that follow, even if this
+    // test throws.
+    iScopedLogFilenameCallback logToPath([path]() { return path.string(); });
+
+    XmLog::Instance().ErrCount();
+    XmLog::Instance().GetAndClearStackStr();
+    TS_ASSERT(!bfs::exists(path));
+
+    XM_LOG(xmlog::debug, "First message");
+    TS_ASSERT(bfs::exists(path));
+    std::ifstream in(path.string());
+    std::string contents((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    TS_ASSERT(contents.find("Start Log") != std::string::npos);
+    TS_ASSERT(contents.find("First message") != std::string::npos);
+  }
+
+  boost::system::error_code ignored;
+  bfs::remove(path, ignored); // a leftover temp file is not a test failure
+#endif
+} // XmLogUnitTests::testFileOpenedOnFirstMessage
+//------------------------------------------------------------------------------
+/// \brief The default log goes in the folder XMS_PYTHON_APP_TEMP_DIRECTORY
+///        names when that folder exists, otherwise in the system temp folder.
+//------------------------------------------------------------------------------
+void XmLogUnitTests::testLogDirectoryFromEnvironment()
+{
+#if !defined(__EMSCRIPTEN__)
+  const char* const name = "XMS_PYTHON_APP_TEMP_DIRECTORY";
+  const bfs::path systemTemp = bfs::temp_directory_path();
+  const bfs::path existing = systemTemp / bfs::unique_path("xmlog-dir-%%%%-%%%%");
+  const bfs::path missing = systemTemp / bfs::unique_path("xmlog-missing-%%%%-%%%%");
+  bfs::create_directory(existing);
+
+  {
+    xms::iScopedEnvironmentVariable var(name, existing.string());
+    TS_ASSERT_EQUALS(existing.string(), xms::iLogDirectory().string());
+    const bfs::path logPath(xms::iDefaultLogPath());
+    TS_ASSERT_EQUALS(existing.string(), logPath.parent_path().string());
+  }
+  {
+    // A relative folder is taken from the current working folder
+    xms::iScopedEnvironmentVariable var(name, std::string("."));
+    TS_ASSERT_EQUALS((bfs::current_path() / ".").string(), xms::iLogDirectory().string());
+  }
+  {
+    xms::iScopedEnvironmentVariable var(name, missing.string());
+    TS_ASSERT_EQUALS(systemTemp.string(), xms::iLogDirectory().string());
+  }
+  {
+    xms::iScopedEnvironmentVariable var(name, std::string());
+    TS_ASSERT_EQUALS(systemTemp.string(), xms::iLogDirectory().string());
+  }
+  {
+    xms::iScopedEnvironmentVariable var(name, std::nullopt);
+    TS_ASSERT_EQUALS(systemTemp.string(), xms::iLogDirectory().string());
+  }
+
+  boost::system::error_code ignored;
+  bfs::remove(existing, ignored); // a leftover temp folder is not a test failure
+#endif
+} // XmLogUnitTests::testLogDirectoryFromEnvironment
+//------------------------------------------------------------------------------
+/// \brief The default log folder and name are empty, rather than throwing,
+///        when the system temp folder is missing.
+//------------------------------------------------------------------------------
+void XmLogUnitTests::testNoDefaultLogWithoutTempFolder()
+{
+// POSIX only: there the system temp folder comes from TMPDIR first. On
+// Windows, boost reads TMP and TEMP from the C runtime's environment, which
+// iScopedEnvironmentVariable does not change, and falls back to the Windows
+// folder's Temp without checking that it exists.
+#if !defined(__EMSCRIPTEN__) && !defined(_WIN32) && !defined(_WIN64)
+  const bfs::path missing =
+    bfs::temp_directory_path() / bfs::unique_path("xmlog-missing-%%%%-%%%%");
+  xms::iScopedEnvironmentVariable xmsVar("XMS_PYTHON_APP_TEMP_DIRECTORY", std::nullopt);
+  xms::iScopedEnvironmentVariable tmpVar("TMPDIR", missing.string());
+  TS_ASSERT(xms::iLogDirectory().empty());
+  TS_ASSERT(xms::iDefaultLogPath().empty());
+#endif
+} // XmLogUnitTests::testNoDefaultLogWithoutTempFolder
 #endif
 
 #pragma warning(pop)
