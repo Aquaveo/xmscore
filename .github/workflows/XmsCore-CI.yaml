@@ -134,7 +134,7 @@ jobs:
         run: |
           # The plugins the generated .flake8 relies on ride in on the [ci]
           # extra; xmsconan's pyproject.toml says which, and why each one.
-          pip install --upgrade "xmsconan[ci]>=2.36.1,<3" -i https://public.aquapi.aquaveo.com/aquaveo/dev/+simple
+          pip install --upgrade "xmsconan[ci]>=2.37.0,<3" -i https://public.aquapi.aquaveo.com/aquaveo/dev/+simple
       # Generates .flake8 first, so CI lints with the same config developers
       # use locally. Do not inline the flake8 settings here: that duplicates
       # .flake8.jinja and the two copies drift apart silently. Which package
@@ -157,7 +157,7 @@ jobs:
         build_type: ["Release", "Debug"]
 
     env:
-      MATRIX_NAME: ${{ matrix.platform }}-Clang${{ matrix.compiler-version }}-${{ matrix.build_type }}
+      MATRIX_NAME: ${{ matrix.platform }}-Clang${{ matrix.compiler-version }}-${{ matrix.build_type }}-py${{ matrix.python-version }}
       # What this leg builds. `job build` narrows the matrix by $BUILD_TYPE
       # and fans its pybind configuration out over $PYTHON_TARGET_VERSION,
       # which together are the JSON `--filter` this job used to interpolate.
@@ -186,7 +186,7 @@ jobs:
       # Install Python Dependencies
       - name: Install Python Dependencies
         run: |
-          python -m pip install --upgrade "xmsconan[ci]>=2.36.1,<3" -i https://public.aquapi.aquaveo.com/aquaveo/dev/+simple
+          python -m pip install --upgrade "xmsconan[ci]>=2.37.0,<3" -i https://public.aquapi.aquaveo.com/aquaveo/dev/+simple
       # Build the Conan Package
       - name: Build the Conan Packages
         run: xmsconan job build
@@ -209,7 +209,7 @@ jobs:
       - name: Upload wheel artifact
         uses: actions/upload-artifact@v7
         with:
-          name: wheel-${{ runner.os }}
+          name: wheel-${{ runner.os }}-py${{ matrix.python-version }}
           path: wheelhouse/*.whl
         if: matrix.build_type == 'Release'
       # Upload wheel to Aquapi
@@ -301,7 +301,7 @@ jobs:
       # Install Python Dependencies
       - name: Install Python Dependencies
         run: |
-          pip install --upgrade "xmsconan[ci]>=2.36.1,<3" -i https://public.aquapi.aquaveo.com/aquaveo/dev/+simple
+          pip install --upgrade "xmsconan[ci]>=2.37.0,<3" -i https://public.aquapi.aquaveo.com/aquaveo/dev/+simple
       # Build the Conan Package
       - name: Build the Conan Packages
         run: xmsconan job build
@@ -440,7 +440,7 @@ jobs:
       # Install Python Dependencies
       - name: Install Python Dependencies
         run: |
-          python -m pip install --upgrade "xmsconan[ci]>=2.36.1,<3" -i https://public.aquapi.aquaveo.com/aquaveo/dev/+simple
+          python -m pip install --upgrade "xmsconan[ci]>=2.37.0,<3" -i https://public.aquapi.aquaveo.com/aquaveo/dev/+simple
       # Setup Visual Studio
       - name: Setup Visual Studio
         uses: microsoft/setup-msbuild@30375c66a4eea26614e0d39710365f22f8b0af57  # v3
